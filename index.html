@@ -1,0 +1,546 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Goodnight Bloom</title>
+<style>
+  html, body { margin:0; height:100%; overflow:hidden; background:#070a1a; }
+  canvas { display:block; width:100%; height:100%; cursor:pointer; }
+  #hint {
+    position:fixed; bottom:14px; width:100%; text-align:center;
+    color:#cfd3ff; font:italic 14px Georgia, serif; opacity:0;
+    transition:opacity 2s; pointer-events:none;
+  }
+  #hint.show { opacity:.7; }
+</style>
+</head>
+<body>
+<canvas id="sky"></canvas>
+<div id="hint">tap to dream again</div>
+
+<script>
+const canvas = document.getElementById('sky');
+const ctx = canvas.getContext('2d');
+const paint = document.createElement('canvas');   // the flower lives here
+const pctx = paint.getContext('2d');
+const hint = document.getElementById('hint');
+
+const TAU = Math.PI * 2;
+const rand = (a, b) => a + Math.random() * (b - a);
+const lerp = (a, b, t) => a + (b - a) * t;
+const ease = t => t < .5 ? 2*t*t : 1 - Math.pow(-2*t + 2, 2) / 2;
+const HEAD = { x: 400, y: 620 };
+const WATER = 1090;                 // pond surface (design units)
+let word, pen, fireflies, petals, shooting, ripples;
+
+let W, H, DPR, S, OX, OY;
+let stages, stage, queue, butterflies, sparks, stars, finished, doneAt, last;
+
+/* ---------- geometry ---------- */
+function bez(p, t) {                       // cubic bezier point
+  const u = 1 - t;
+  const a = u*u*u, b = 3*u*u*t, c = 3*u*t*t, d = t*t*t;
+  return {
+    x: a*p[0].x + b*p[1].x + c*p[2].x + d*p[3].x,
+    y: a*p[0].y + b*p[1].y + c*p[2].y + d*p[3].y
+  };
+}
+const P = (x, y) => ({ x, y });
+
+/* A petal or leaf is filled by many curved strokes running base -> tip */
+function blade(base, angle, len, wid, color, strokes, curl = 0) {
+  const c = Math.cos(angle), s = Math.sin(angle);
+  const at = (f, side) => P(base.x + c*f*len - s*side, base.y + s*f*len + c*side);
+  const out = [];
+  for (let i = 0; i < strokes; i++) {
+    const k = i / (strokes - 1) * 2 - 1;   // -1 .. 1 across the blade
+    out.push({
+      pts: [at(0, 0), at(.3, k*wid*.85 + curl*.3), at(.75, k*wid + curl*.7), at(1 - Math.abs(k)*.12, k*wid*.12 + curl)],
+      color: color(k), width: wid / strokes * 2.8, alpha: .8, speed: rand(.9, 1.2)
+    });
+  }
+  // bright midrib and tip highlight
+  out.push({
+    pts: [at(.05, 0), at(.35, curl*.3), at(.65, curl*.7), at(.9, curl*.95)],
+    color: 'rgba(255,245,240,.55)', width: 1.6, alpha: .7, speed: 1
+  });
+  return out;
+}
+
+function ring(count, offset, radius, len, wid, hue, sat, light, strokes, C = HEAD) {
+  const petals = [];
+  for (let i = 0; i < count; i++) {
+    const a = offset + i / count * TAU;
+    const base = P(C.x + Math.cos(a)*radius, C.y + Math.sin(a)*radius);
+    const h = hue + rand(-6, 6);
+    petals.push(...blade(base, a, len*rand(.94, 1.05), wid,
+      k => `hsl(${h + k*9} ${sat}% ${light + (1 - Math.abs(k))*-8 + Math.abs(k)*12 + rand(-4,4)}%)`,
+      strokes, rand(-10, 10)));
+  }
+  return petals.sort(() => Math.random() - .5);
+}
+
+function seeds(C, n, step, hue) {       // golden-angle seed spiral
+  return Array.from({ length: n }, (_, i) => {
+    const r = step * Math.sqrt(i), a = i * 2.399963;
+    return { dot: P(C.x + Math.cos(a)*r, C.y + Math.sin(a)*r),
+      color: `hsl(${hue + r*.4} 95% ${32 + r*.55 + rand(-6,10)}%)`, width: step*.72 + r*.022 };
+  });
+}
+const line = (a, b, c, d, color, width, speed = .7) => ({ pts: [a, b, c, d], color, width, alpha: 1, speed });
+
+function buildStages() {
+  const stem = [];
+  for (let i = 0; i < 9; i++) {
+    const o = (i - 4) * 2;
+    stem.push(line(P(390 + o, WATER), P(340 + o, 960), P(455 + o, 790), P(HEAD.x + o*.5, HEAD.y + 20),
+      `hsl(${105 + i*3} 48% ${24 + i*3}%)`, 4));
+  }
+  const vine = 'hsl(130 45% 38%)';
+  const L = P(150, 830), R = P(655, 880);          // the two little blossoms
+  stem.push(
+    line(P(388, 1040), P(250, 1040), P(130, 960), L, vine, 5),
+    line(P(405, 960),  P(520, 990),  P(660, 990), R, vine, 5),
+    line(P(250, 1005), P(200, 1030), P(150, 990), P(185, 975), vine, 2.2),
+    line(P(560, 980),  P(610, 1050), P(690, 1010), P(650, 985), vine, 2.2)
+  );
+  const green = k => `hsl(${125 + k*18} 52% ${28 + Math.abs(k)*14}%)`;
+  const leaves = [
+    ...blade(P(398, 955), Math.PI + .5, 170, 52, green, 15, 28),
+    ...blade(P(408, 880), -.55, 160, 48, green, 15, -24)
+  ];
+  const pad = k => `hsl(${155 + k*14} 45% ${20 + Math.abs(k)*9}%)`;
+  [[150, 1125, 0, 120], [690, 1135, Math.PI, 130], [330, 1165, 0, 90]].forEach(([x, y, a, len]) =>
+    leaves.push(...blade(P(x - Math.cos(a)*len/2, y), a, len, 17, pad, 9)));
+
+  const side = [
+    ...ring(8, .2, 8, 72, 24, 265, 85, 56, 9, L), ...ring(6, 0, 4, 42, 16, 300, 90, 68, 8, L),
+    ...ring(8, 0, 8, 66, 22, 195, 85, 48, 9, R),  ...ring(6, .5, 4, 38, 15, 175, 85, 66, 8, R)
+  ];
+  return [
+    stem,
+    leaves,
+    ring(14, 0,   34, 244, 62, 285, 72, 40, 13),
+    ring(13, .23, 30, 204, 56, 322, 82, 50, 13),
+    ring(11, .05, 24, 158, 46, 345, 92, 58, 12),
+    [...ring(8, .3, 16, 108, 34, 18, 96, 66, 11), ...side],
+    [...seeds(HEAD, 210, 4.2, 22), ...seeds(L, 24, 3.6, 40), ...seeds(R, 24, 3.6, 40)]
+  ];
+}
+
+/* ---------- handwritten "goodnight" ---------- */
+function buildWord() {
+  const g = [[[66,-82],[42,-100],[12,-84],[1,-46],[14,-7],[42,-8],[63,-40],[68,-98],[67,-30],[63,45],[42,90],[14,94],[8,68],[36,38],[88,-6]], 90];
+  const o = [[[44,-98],[15,-84],[2,-46],[14,-7],[42,-3],[64,-32],[67,-72],[45,-98],[36,-78],[54,-66],[80,-76]], 82];
+  const L = {
+    g: [[g[0]], 92], o: [[o[0]], 82],
+    d: [[[[62,-80],[40,-100],[10,-82],[1,-42],[15,-4],[42,-12],[62,-55]], [[82,-200],[70,-120],[64,-45],[70,-5],[94,-14]]], 98],
+    n: [[[[0,-72],[18,-99],[20,-55],[17,0]], [[18,-48],[40,-92],[62,-96],[69,-70],[66,-24],[73,-2],[92,-16]]], 96],
+    i: [[[[0,-68],[18,-98],[17,-42],[20,-7],[33,0],[50,-18]], [[23,-138],[26,-142]]], 56],
+    h: [[[[30,-198],[20,-130],[16,-60],[16,0]], [[17,-45],[40,-92],[62,-96],[69,-68],[66,-22],[74,-2],[92,-16]]], 98],
+    t: [[[[24,-175],[20,-80],[22,-14],[40,0],[64,-20]], [[-6,-116],[56,-119]]], 62]
+  };
+  const pts = [];
+  let x = 0, stroke = 0;
+  for (const ch of 'goodnight') {
+    const [strokes, adv] = L[ch];
+    for (const st of strokes) {
+      stroke++;
+      for (let i = 0; i < st.length - 1; i++) {      // Catmull-Rom smoothing
+        const p0 = st[i-1] || st[i], p1 = st[i], p2 = st[i+1], p3 = st[i+2] || p2;
+        const steps = Math.ceil(Math.hypot(p2[0]-p1[0], p2[1]-p1[1]) / 3);
+        for (let j = 0; j < steps; j++) {
+          const t = j / steps;
+          const f = k => .5 * (2*p1[k] + (p2[k]-p0[k])*t + (2*p0[k]-5*p1[k]+4*p2[k]-p3[k])*t*t
+                                + (3*p1[k]-p0[k]-3*p2[k]+p3[k])*t*t*t);
+          pts.push({ x: x + f(0), y: f(1), stroke });
+        }
+      }
+    }
+    x += adv + 4;
+  }
+  const k = 700 / x;                                  // fit and slant
+  return pts.map(p => ({ x: 40 + (p.x - p.y*.16) * k, y: 240 + p.y*k, stroke: p.stroke }));
+}
+
+/* ---------- butterflies ---------- */
+class Butterfly {
+  constructor(i) {
+    const edge = Math.random() < .5 ? -120 : 920;
+    this.x = edge; this.y = rand(-100, 1000);
+    this.hue = [195, 265, 310, 35, 50, 175][i % 6] + rand(-12, 12);
+    this.size = rand(10, 17);
+    this.angle = 0;
+    this.phase = rand(0, TAU);
+    this.job = null;
+    this.delay = rand(0, 2.2);
+    this.home = { r: rand(230, 420), a: rand(0, TAU), v: rand(.12, .35) * (i % 2 ? 1 : -1) };
+  }
+
+  take() {
+    const j = queue.shift();
+    if (!j) return;
+    this.job = j;
+    this.mode = 'fly';
+    this.t = 0;
+    const to = j.dot || j.pts[0];
+    const from = P(this.x, this.y);
+    const d = Math.hypot(to.x - from.x, to.y - from.y);
+    this.path = [from,
+      P(from.x + rand(-130, 130), from.y + rand(-130, 130)),
+      P(to.x + rand(-90, 90),     to.y + rand(-90, 90)),
+      to];
+    this.dur = j.dot ? .12 + d/1100 : .15 + d/800;
+    this.prev = null;
+  }
+
+  move(x, y, dt) {
+    const dx = x - this.x, dy = y - this.y;
+    if (dx*dx + dy*dy > .05) {
+      const want = Math.atan2(dy, dx) + Math.PI/2;
+      const diff = Math.atan2(Math.sin(want - this.angle), Math.cos(want - this.angle));
+      this.angle += diff * Math.min(1, dt*10);
+    }
+    this.x = x; this.y = y;
+  }
+
+  update(dt, time) {
+    this.phase += dt * (this.job ? 22 : 13);
+    if (this.delay > 0) { this.delay -= dt; return; }
+    if (!this.job) this.take();
+
+    const j = this.job;
+    if (!j && this.perch) {                    // settle on the lettering
+      const p = this.perch;
+      this.phase -= dt * 9;
+      this.size += (6.5 - this.size) * Math.min(1, dt*1.5);
+      const f = Math.min(1, dt * 3);
+      this.move(lerp(this.x, p.x, f), lerp(this.y, p.y + Math.sin(time*1.5 + p.x*.03)*2, f), dt);
+      this.angle += (Math.sin(p.x)*.6 - this.angle) * f;
+      return;
+    }
+    if (!j) {                                 // nothing to do: circle the bloom
+      const h = this.home;
+      h.a += h.v * dt;
+      const tx = HEAD.x + Math.cos(h.a) * h.r + Math.sin(time*1.3 + this.phase*.07) * 25;
+      const ty = HEAD.y + Math.sin(h.a) * h.r * .85 + Math.cos(time*1.7 + h.r) * 22;
+      const f = Math.min(1, dt * 1.4);
+      this.move(lerp(this.x, tx, f), lerp(this.y, ty, f), dt);
+      return;
+    }
+
+    if (this.mode === 'fly') {
+      this.t = Math.min(1, this.t + dt/this.dur);
+      const q = bez(this.path, ease(this.t));
+      this.move(q.x, q.y, dt);
+      if (this.t === 1) {
+        if (j.dot) { this.dab(j); this.job = null; }
+        else { this.mode = 'paint'; this.t = 0; this.prev = j.pts[0]; }
+      }
+    } else {                                   // trace the stroke, leaving color
+      const t0 = this.t;
+      this.t = Math.min(1, this.t + dt * 1.35 * j.speed);
+      const n = Math.ceil((this.t - t0) * 60) || 1;
+      let q = this.prev;
+      for (let i = 1; i <= n; i++) {
+        const u = lerp(t0, this.t, i/n);
+        q = bez(j.pts, u);
+        pctx.strokeStyle = j.color;
+        pctx.globalAlpha = j.alpha;
+        pctx.lineCap = 'round';
+        pctx.lineWidth = j.width * (.25 + Math.sin(Math.PI * (u*.85 + .07)));
+        pctx.beginPath();
+        pctx.moveTo(this.prev.x, this.prev.y);
+        pctx.lineTo(q.x, q.y);
+        pctx.stroke();
+        this.prev = q;
+      }
+      pctx.globalAlpha = 1;
+      this.move(q.x, q.y, dt);
+      if (Math.random() < dt*14) spark(q.x, q.y, this.hue);
+      if (this.t === 1) this.job = null;
+    }
+  }
+
+  dab(j) {
+    pctx.fillStyle = j.color;
+    pctx.shadowColor = '#ffb52e';
+    pctx.shadowBlur = 0;
+    pctx.shadowBlur = 6;
+    pctx.beginPath();
+    pctx.arc(j.dot.x, j.dot.y, j.width, 0, TAU);
+    pctx.fill();
+    pctx.shadowBlur = 0;
+    if (Math.random() < .35) spark(j.dot.x, j.dot.y, 45);
+  }
+
+  draw() {
+    const s = this.size;
+    const flap = .18 + .82 * Math.abs(Math.cos(this.phase * .5));
+    ctx.save();
+    ctx.translate(this.x, this.y);
+    ctx.rotate(this.angle);
+    ctx.shadowColor = `hsl(${this.hue} 100% 65%)`;
+    ctx.shadowBlur = 12 * S * DPR;
+    for (const side of [-1, 1]) {
+      ctx.save();
+      ctx.scale(side * flap, 1);
+      const g = ctx.createRadialGradient(0, 0, 1, 0, 0, s*1.5);
+      g.addColorStop(0, `hsl(${this.hue + 40} 100% 85%)`);
+      g.addColorStop(.6, `hsl(${this.hue} 90% 62%)`);
+      g.addColorStop(1, `hsl(${this.hue - 30} 80% 30%)`);
+      ctx.fillStyle = g;
+      ctx.beginPath();                         // upper wing
+      ctx.moveTo(0, -s*.15);
+      ctx.bezierCurveTo(s*.5, -s*1.3, s*1.7, -s*1.2, s*1.35, -s*.35);
+      ctx.bezierCurveTo(s*1.15, s*.1, s*.5, s*.1, 0, 0);
+      ctx.fill();
+      ctx.beginPath();                         // lower wing
+      ctx.moveTo(0, s*.05);
+      ctx.bezierCurveTo(s*.9, s*.05, s*1.15, s*.7, s*.65, s*.95);
+      ctx.bezierCurveTo(s*.3, s*1.15, s*.1, s*.6, 0, s*.2);
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#1c1020';
+    ctx.beginPath();
+    ctx.ellipse(0, s*.05, s*.1, s*.55, 0, 0, TAU);
+    ctx.fill();
+    ctx.strokeStyle = '#e9dcff';
+    ctx.lineWidth = .7;
+    ctx.beginPath();
+    ctx.moveTo(0, -s*.45); ctx.quadraticCurveTo(-s*.15, -s*.9, -s*.45, -s);
+    ctx.moveTo(0, -s*.45); ctx.quadraticCurveTo( s*.15, -s*.9,  s*.45, -s);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function spark(x, y, hue) {
+  sparks.push({ x, y, vx: rand(-20, 20), vy: rand(-30, 10), life: 1, hue });
+}
+
+/* ---------- scene ---------- */
+function reset() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  canvas.width = paint.width = W * DPR;
+  canvas.height = paint.height = H * DPR;
+  S = Math.min(W / 800, H / 1200);
+  OX = (W - 800*S) / 2; OY = (H - 1200*S) / 2;
+  pctx.setTransform(S*DPR, 0, 0, S*DPR, OX*DPR, OY*DPR);
+
+  stages = buildStages();
+  stage = 0;
+  queue = stages[0].slice();
+  butterflies = Array.from({ length: 76 }, (_, i) => new Butterfly(i));
+  word = buildWord();
+  pen = null;
+  sparks = []; petals = []; ripples = []; shooting = null;
+  stars = Array.from({ length: 220 }, () => ({ x: rand(0, W), y: rand(0, H), r: rand(.3, 1.4), p: rand(0, TAU) }));
+  fireflies = Array.from({ length: 35 }, () => ({ x: rand(0, 800), y: rand(450, 1150), p: rand(0, TAU), v: rand(.2, .7) }));
+  finished = false; doneAt = 0; last = 0;
+  hint.classList.remove('show');
+}
+
+function glow(x, y, r, color) {
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, color); g.addColorStop(1, 'transparent');
+  ctx.fillStyle = g;
+  ctx.fillRect(x - r, y - r, r*2, r*2);
+}
+
+function drawSky(time) {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#03041a'); sky.addColorStop(.65, '#171448'); sky.addColorStop(1, '#2b1d55');
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.globalCompositeOperation = 'lighter';
+  for (let n = 0; n < 3; n++) {                        // aurora ribbons
+    for (let x = 0; x <= W; x += 9) {
+      const y = H*(.17 + n*.09) + Math.sin(x*.006 + time*.25 + n*2)*H*.05 + Math.sin(x*.017 - time*.4)*H*.015;
+      const h = H * (.09 + .04*Math.sin(x*.03 + time + n));
+      const g = ctx.createLinearGradient(0, y - h, 0, y + h*.4);
+      g.addColorStop(0, 'transparent');
+      g.addColorStop(.75, `hsl(${150 + n*55} 90% 55% / .07)`);
+      g.addColorStop(1, 'transparent');
+      ctx.fillStyle = g;
+      ctx.fillRect(x, y - h, 9, h*1.4);
+    }
+  }
+  ctx.globalCompositeOperation = 'source-over';
+
+  ctx.fillStyle = '#fff';
+  for (const s of stars) {
+    ctx.globalAlpha = .2 + .6 * (1 + Math.sin(time*1.5 + s.p)) / 2;
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, TAU); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  if (!shooting && Math.random() < .004) shooting = { x: rand(0, W*.7), y: rand(0, H*.3), t: 0 };
+  if (shooting) {
+    shooting.t += .018;
+    const x = shooting.x + shooting.t*300, y = shooting.y + shooting.t*120;
+    const g = ctx.createLinearGradient(x - 90, y - 36, x, y);
+    g.addColorStop(0, 'transparent'); g.addColorStop(1, `rgba(255,255,255,${1 - shooting.t})`);
+    ctx.strokeStyle = g; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(x - 90, y - 36); ctx.lineTo(x, y); ctx.stroke();
+    if (shooting.t >= 1) shooting = null;
+  }
+
+  // crescent moon
+  const mx = OX + 690*S, my = OY + 345*S, r = 48*S;
+  glow(mx, my, r*3.5, 'rgba(255,236,190,.22)');
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(mx - r*2, my - r*2, r*4, r*4);
+  ctx.arc(mx - r*.45, my - r*.28, r*.9, 0, TAU);
+  ctx.clip('evenodd');
+  ctx.fillStyle = '#fff0c4';
+  ctx.beginPath(); ctx.arc(mx, my, r, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+
+function drawPond(time) {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  const wy = Math.round((OY + WATER*S) * DPR), h = canvas.height - wy;
+  const g = ctx.createLinearGradient(0, wy, 0, canvas.height);
+  g.addColorStop(0, '#1c2262'); g.addColorStop(1, '#03051a');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, wy, canvas.width, h);
+  ctx.globalAlpha = .3;
+  const slice = Math.max(2, Math.round(3*DPR));
+  for (let y = 0; y < h; y += slice) {                 // wavy reflection
+    const sy = wy - y*2.2 - slice;
+    if (sy < 0) break;
+    ctx.drawImage(paint, 0, sy, canvas.width, slice,
+      Math.sin(y*.07 - time*2.2) * (2 + y*.04) * DPR, wy + y, canvas.width, slice);
+  }
+  ctx.globalAlpha = 1;
+  ctx.setTransform(S*DPR, 0, 0, S*DPR, OX*DPR, OY*DPR);
+  if (Math.random() < .035) ripples.push({ x: rand(40, 760), y: rand(WATER + 15, 1190), t: 0 });
+  ripples = ripples.filter(r => (r.t += .007) < 1);
+  ctx.lineWidth = 1.5;
+  for (const r of ripples) {
+    ctx.strokeStyle = `rgba(170,200,255,${.45*(1 - r.t)})`;
+    ctx.beginPath(); ctx.ellipse(r.x, r.y, 70*r.t, 16*r.t, 0, 0, TAU); ctx.stroke();
+  }
+}
+
+function writeWord(dt, time) {
+  if (!pen) {                                          // choose a golden scribe
+    const b = butterflies[0];
+    b.scribe = true; b.hue = 46; b.size = 22;
+    pen = { i: 0, b, rest: 0, next: 1 };
+  }
+  const b = pen.b, first = word[0];
+  if (pen.i === 0 && Math.hypot(b.x - first.x, b.y - first.y) > 8) {
+    const f = Math.min(1, dt*3);
+    b.move(lerp(b.x, first.x, f), lerp(b.y, first.y, f), dt);
+    return;
+  }
+  const before = Math.floor(pen.i);
+  pen.i = Math.min(word.length - 1, pen.i + dt*105);
+  for (let i = before + 1; i <= Math.floor(pen.i); i++) {
+    spark(word[i].x, word[i].y, 45);
+    if (i % Math.floor(word.length / 75) === 0 && pen.next < butterflies.length)
+      butterflies[pen.next++].perch = word[i];
+  }
+  const p = word[Math.floor(pen.i)];
+  if (pen.i < word.length - 1) b.move(p.x, p.y, dt);
+}
+
+function drawWord(time) {
+  if (!pen) return;
+  const n = Math.floor(pen.i);
+  ctx.lineCap = ctx.lineJoin = 'round';
+  ctx.shadowColor = '#ffc45c';
+  ctx.shadowBlur = (18 + 7*Math.sin(time*2)) * S * DPR;
+  for (const [width, color] of [[11, 'rgba(255,190,90,.55)'], [4.5, '#fff6d8']]) {
+    ctx.strokeStyle = color; ctx.lineWidth = width;
+    ctx.beginPath();
+    for (let i = 0; i <= n; i++) {
+      const p = word[i];
+      if (i && p.stroke === word[i-1].stroke) ctx.lineTo(p.x, p.y);
+      else ctx.moveTo(p.x, p.y);
+    }
+    ctx.stroke();
+  }
+  ctx.shadowBlur = 0;
+}
+
+function frame(ms) {
+  const time = ms / 1000;
+  const dt = last ? Math.min(.033, time - last) : .016;
+  last = time;
+
+  // next layer begins only when this one is fully painted
+  if (!queue.length && butterflies.every(b => !b.job)) {
+    if (stage < stages.length - 1) queue = stages[++stage].slice();
+    else if (!finished) {
+      finished = true; doneAt = time;
+      for (let i = 0; i < 160; i++) {                  // bloom burst
+        const a = rand(0, TAU), r = rand(20, 290);
+        spark(HEAD.x + Math.cos(a)*r, HEAD.y + Math.sin(a)*r, rand(20, 70));
+      }
+    }
+  }
+
+  drawSky(time);
+  if (finished) {
+    const k = Math.min(1, (time - doneAt) / 3);
+    glow(OX + HEAD.x*S, OY + HEAD.y*S, 430*S, `rgba(255,130,210,${k*(.34 + .07*Math.sin(time*2))})`);
+    if (Math.random() < .05) petals.push({ x: HEAD.x + rand(-220, 220), y: HEAD.y + rand(-80, 180), p: rand(0, TAU), hue: rand(290, 360) });
+    if (time - doneAt > 2) writeWord(dt, time);
+    if (pen && pen.i >= word.length - 1) {
+      pen.rest += dt;
+      const b = pen.b;                                 // scribe rests after the "t"
+      b.move(lerp(b.x, 765, dt*1.5), lerp(b.y, 150 + Math.sin(time*2)*8, dt*1.5), dt);
+      if (pen.rest > 2) hint.classList.add('show');
+    }
+  }
+
+  for (const b of butterflies) if (!b.scribe) b.update(dt, time); else b.phase += dt*16;
+
+  drawPond(time);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(paint, 0, 0);
+  ctx.setTransform(S*DPR, 0, 0, S*DPR, OX*DPR, OY*DPR);
+  drawWord(time);
+
+  ctx.globalCompositeOperation = 'lighter';
+  sparks = sparks.filter(p => (p.life -= dt*.8) > 0);
+  for (const p of sparks) {
+    p.x += p.vx*dt; p.y += p.vy*dt;
+    ctx.fillStyle = `hsl(${p.hue} 100% 78% / ${p.life})`;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 2.6*p.life, 0, TAU); ctx.fill();
+  }
+  for (const f of fireflies) {
+    const x = f.x + Math.sin(time*f.v + f.p)*40, y = f.y + Math.cos(time*f.v*1.3 + f.p)*30;
+    glow(x, y, 11, `rgba(220,255,130,${.15 + .6*Math.max(0, Math.sin(time*2 + f.p))})`);
+  }
+  ctx.globalCompositeOperation = 'source-over';
+
+  petals = petals.filter(p => p.y < WATER + 40);
+  for (const p of petals) {                            // drifting petals
+    p.y += 38*dt; p.x += Math.sin(time*1.4 + p.p)*26*dt;
+    ctx.fillStyle = `hsl(${p.hue} 90% 72% / .85)`;
+    ctx.beginPath(); ctx.ellipse(p.x, p.y, 9, 4.5, time + p.p, 0, TAU); ctx.fill();
+  }
+
+  for (const b of butterflies) b.draw();
+  requestAnimationFrame(frame);
+}
+
+let resizeTimer;
+addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(reset, 250); });
+canvas.addEventListener('pointerdown', reset);
+reset();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
